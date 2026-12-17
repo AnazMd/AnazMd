@@ -30,9 +30,10 @@ Sign up at https://www.themoviedb.org → Settings → API → copy the API key 
 3. **Environment Variables**:
    | Name | Value |
    |---|---|
-   | `SUPABASE_URL` | Project URL from Supabase |
-   | `SUPABASE_ANON_KEY` | anon / publishable key |
    | `TMDB_API_KEY` | TMDB key or token |
+
+   The Supabase URL and publishable key are already built into `api/config.js`
+   (set `SUPABASE_URL` / `SUPABASE_ANON_KEY` only to point at a different project).
 4. **Deploy** → the site is at `https://bakkrtomatoes.vercel.app`.
 
 If the code isn't on the repo's default branch, either merge it into `main`, or set
