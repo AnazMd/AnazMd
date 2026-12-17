@@ -1,14 +1,15 @@
 /* BakkrTomatoes
-   Public: everyone sees Bakkr's verdicts, read from ratings.json in the repo.
-   Admin: Bakkr logs in; his password decrypts secret.json (a GitHub key + TMDB key),
-   which lets him swipe and save verdicts back to ratings.json. */
+   Public: everyone sees Bakkr's verdicts from the Supabase `ratings` table.
+   Admin: Bakkr logs in with Supabase Auth and his swipes are saved there.
+   Movies come from TMDB through /api/tmdb (key stays on the server),
+   or Apple's free iTunes catalogue when no TMDB key is configured. */
 (() => {
 'use strict';
 
 const $ = id => document.getElementById(id);
-const C = window.BAKKR_CONFIG || {};
+let C = {}, sb = null;
 const IMG = 'https://image.tmdb.org/t/p/';
-const SESSION = 'bakkr.session', PENDING = 'bakkr.pending', PREFS = 'bakkr.prefs';
+const PENDING = 'bakkr.pending', PREFS = 'bakkr.prefs';
 const GENRES = {28:'Action',12:'Adventure',16:'Animation',35:'Comedy',80:'Crime',99:'Documentary',18:'Drama',10751:'Family',14:'Fantasy',36:'History',27:'Horror',10402:'Music',9648:'Mystery',10749:'Romance',878:'Sci-Fi',10770:'TV Movie',53:'Thriller',10752:'War',37:'Western'};
 const TMDB_SOURCES = [
   ['popular','Popular right now','/movie/popular'],
@@ -33,12 +34,11 @@ const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; 
 const store = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
 
 let D = {votes: {}, skipped: {}};          // what the world sees
-let session = load(SESSION, null);         // {gh, tmdb} on Bakkr's device only
+let session = null;                        // Supabase auth session (Bakkr only)
 let pending = load(PENDING, {});           // unsaved changes: id -> {v, t, m}
 let prefs = load(PREFS, {source: '', pages: {}});
-const admin = () => !!session?.gh;
-const tmdbKey = () => (session?.tmdb || '').trim();
-const mode = () => tmdbKey() ? 'tmdb' : 'apple';
+const admin = () => !!session;
+const mode = () => C.tmdb ? 'tmdb' : 'apple';
 
 let queue = [], busy = false, loading = false, loadErr = '', starved = false, hist = [];
 
@@ -72,8 +72,11 @@ function jsonp(url) {
 const slim = m => ({id: m.id, title: m.title, year: m.year, poster: m.poster, thumb: m.thumb,
   overview: (m.overview || '').slice(0, 400), rating: m.rating, genres: m.genres});
 
-/* ---------- ratings data (public read, admin write) ---------- */
-const clean = d => ({votes: (d && typeof d.votes === 'object' && d.votes) || {}, skipped: (d && typeof d.skipped === 'object' && d.skipped) || {}});
+/* ---------- ratings data (Supabase) ---------- */
+const toRow = (id, p) => ({movie_id: id, verdict: p.v, title: p.m.title || 'Untitled', year: p.m.year || null, poster: p.m.poster || null,
+  thumb: p.m.thumb || null, overview: p.m.overview || null, rating: p.m.rating || null, genres: p.m.genres || null, updated_at: new Date(p.t).toISOString()});
+const fromRow = r => ({v: r.verdict, t: Date.parse(r.updated_at) || 0, m: {id: r.movie_id, title: r.title, year: r.year, poster: r.poster,
+  thumb: r.thumb, overview: r.overview, rating: r.rating, genres: r.genres}});
 function applyPending(d) {
   for (const [id, p] of Object.entries(pending)) {
     delete d.votes[id]; delete d.skipped[id];
@@ -82,25 +85,15 @@ function applyPending(d) {
   }
   return d;
 }
-async function loadPublic() {
-  const urls = [`https://raw.githubusercontent.com/${C.owner}/${C.repo}/${C.branch}/ratings.json?t=${Date.now()}`, `ratings.json?t=${Date.now()}`];
-  for (const u of urls) {
-    try { const r = await fetch(u, {cache: 'no-store'}); if (r.ok) return clean(await r.json()); } catch (e) {}
+async function loadRatings() {
+  const d = {votes: {}, skipped: {}};
+  for (let from = 0; ; from += 1000) {
+    const {data, error} = await sb.from('ratings').select('*').order('updated_at', {ascending: false}).range(from, from + 999);
+    if (error) throw error;
+    for (const r of data) { if (r.verdict === 'skip') d.skipped[r.movie_id] = 1; else d.votes[r.movie_id] = fromRow(r); }
+    if (data.length < 1000) break;
   }
-  throw new Error('Could not load ratings');
-}
-const gh = (path, opt = {}) => fetch(`https://api.github.com/repos/${C.owner}/${C.repo}${path}`, {
-  ...opt, cache: 'no-store', headers: {Authorization: 'Bearer ' + session.gh, Accept: 'application/vnd.github+json', ...(opt.headers || {})}});
-async function loadRemote() { // authoritative copy + sha, for Bakkr
-  const path = '/contents/ratings.json?ref=' + encodeURIComponent(C.branch);
-  const r = await gh(path);
-  if (r.status === 404) return {data: clean(), sha: undefined};
-  if (r.status === 401) throw Object.assign(new Error('GitHub key expired or revoked'), {auth: true});
-  if (!r.ok) throw new Error('GitHub error ' + r.status);
-  const j = await r.json();
-  let text = j.content ? BakkrCrypto.dec.decode(BakkrCrypto.unb64(j.content)) : '';
-  if (!text) text = await (await gh(path, {headers: {Accept: 'application/vnd.github.raw+json'}})).text();
-  return {data: clean(JSON.parse(text || '{}')), sha: j.sha};
+  return d;
 }
 
 let syncing = false, syncTimer, syncState = 'saved', lastErr = '';
@@ -109,10 +102,11 @@ function setSync(s, err = '') {
   const el = $('syncState');
   el.hidden = !admin();
   el.textContent = s === 'saving' ? 'Saving…' : s === 'waiting' ? 'Unsaved' : s === 'error' ? 'Not saved' : 'Saved';
-  if ($('syncInfo')) $('syncInfo').textContent = s === 'error' ? 'Last save failed: ' + err + '. It will retry.'
-    : Object.keys(pending).length ? Object.keys(pending).length + ' change(s) waiting to save.' : 'Everything is saved. The public page shows changes within a few minutes.';
+  const n = Object.keys(pending).length;
+  $('syncInfo').textContent = s === 'error' ? 'Last save failed: ' + err + '. It will retry.'
+    : n ? n + ' change(s) waiting to save.' : 'Everything is saved and live for everyone.';
 }
-function scheduleSync(ms = 6000) {
+function scheduleSync(ms = 1200) {
   setSync('waiting');
   clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms);
 }
@@ -122,29 +116,19 @@ async function sync() {
   syncing = true; setSync('saving');
   const sent = {...pending};
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const {data, sha} = await loadRemote();
-      applyPending(data);
-      const n = Object.keys(sent).length;
-      const body = JSON.stringify({updated: new Date().toISOString(), votes: data.votes, skipped: data.skipped}, null, 1) + '\n';
-      const r = await gh('/contents/ratings.json', {method: 'PUT', body: JSON.stringify({
-        message: `Bakkr judged ${n} movie${n === 1 ? '' : 's'}`, branch: C.branch, sha,
-        content: BakkrCrypto.b64(BakkrCrypto.enc.encode(body))})});
-      if (r.status === 409 || r.status === 422) continue; // someone else wrote; refetch and retry
-      if (r.status === 401 || r.status === 403) throw Object.assign(new Error('GitHub refused the save (key expired or lacks write access)'), {auth: true});
-      if (!r.ok) throw new Error('GitHub error ' + r.status);
-      for (const [id, p] of Object.entries(sent)) if (pending[id] === p || (pending[id] && pending[id].t === p.t)) delete pending[id];
-      store(PENDING, pending);
-      D = applyPending(data);
-      syncing = false;
-      if (Object.keys(pending).length) return scheduleSync(2000);
-      return setSync('saved');
-    }
-    throw new Error('the file kept changing');
+    const ups = Object.entries(sent).filter(([, p]) => p.v).map(([id, p]) => toRow(id, p));
+    const dels = Object.entries(sent).filter(([, p]) => !p.v).map(([id]) => id);
+    if (ups.length) { const {error} = await sb.from('ratings').upsert(ups, {onConflict: 'movie_id'}); if (error) throw error; }
+    if (dels.length) { const {error} = await sb.from('ratings').delete().in('movie_id', dels); if (error) throw error; }
+    for (const [id, p] of Object.entries(sent)) if (pending[id] && pending[id].t === p.t) delete pending[id];
+    store(PENDING, pending);
+    syncing = false;
+    if (Object.keys(pending).length) return scheduleSync(500);
+    setSync('saved');
   } catch (e) {
     syncing = false;
     setSync('error', e.message || 'network error');
-    clearTimeout(syncTimer); syncTimer = setTimeout(sync, 30000);
+    clearTimeout(syncTimer); syncTimer = setTimeout(sync, 20000);
   }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { clearTimeout(syncTimer); sync(); } });
@@ -160,13 +144,11 @@ function change(m, v) {
 
 /* ---------- movie sources ---------- */
 async function tmdb(path, params = {}) {
-  const k = tmdbKey(), u = new URL('https://api.themoviedb.org/3' + path), h = {accept: 'application/json'};
-  if (k.startsWith('eyJ')) h.Authorization = 'Bearer ' + k; else u.searchParams.set('api_key', k);
-  u.searchParams.set('language', 'en-US');
+  const u = new URL('/api/tmdb', location.href);
+  u.searchParams.set('path', path);
   for (const [a, b] of Object.entries(params)) u.searchParams.set(a, b);
-  const r = await fetch(u, {headers: h});
-  if (r.status === 401) throw new Error('TMDB rejected the key.');
-  if (!r.ok) throw new Error('TMDB error ' + r.status);
+  const r = await fetch(u);
+  if (!r.ok) throw new Error(r.status === 502 ? 'TMDB is unreachable or rejected the key.' : 'Movie database error ' + r.status);
   return r.json();
 }
 const fromTmdb = m => ({
@@ -437,7 +419,7 @@ function renderSources() {
 $('source').addEventListener('change', e => { prefs.source = e.target.value; store(PREFS, prefs); queue = []; starved = false; loadErr = ''; renderDeck(); });
 
 function renderSettings() {
-  $('srcStatus').textContent = mode() === 'tmdb' ? 'Connected to TMDB.' : 'No TMDB key in the login, so movies come from Apple\'s free catalogue. Re-run setup.html with a TMDB key to switch.';
+  $('srcStatus').textContent = mode() === 'tmdb' ? 'Connected to TMDB.' : 'No TMDB key set on the server, so movies come from Apple\'s free catalogue. Add TMDB_API_KEY in Vercel to switch.';
   setSync(syncState, lastErr);
 }
 $('syncNow').addEventListener('click', () => { clearTimeout(syncTimer); sync(); });
@@ -458,29 +440,26 @@ $('loginClose').addEventListener('click', () => $('login').hidden = true);
 $('login').addEventListener('click', e => { if (e.target === $('login')) $('login').hidden = true; });
 $('loginForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const user = $('user').value.trim(), pass = $('pass').value;
+  const name = $('user').value.trim(), pass = $('pass').value;
   const msg = $('loginMsg'), btn = $('loginBtn');
-  msg.textContent = ''; btn.disabled = true; btn.textContent = 'Checking…';
-  try {
-    if (!window.crypto?.subtle) throw new Error('This browser can\'t log in here (needs https).');
-    const r = await fetch('secret.json?t=' + Date.now(), {cache: 'no-store'});
-    if (!r.ok) throw new Error('Login isn\'t set up yet. Run setup.html first.');
-    const box = await r.json();
-    let keys;
-    try { keys = await BakkrCrypto.open(box, user, pass); }
-    catch (_) { throw new Error('Wrong username or password. Bakkr only.'); }
-    session = {gh: keys.gh, tmdb: keys.tmdb || ''};
-    store(SESSION, session);
-    $('login').hidden = true; $('pass').value = '';
-    await enterAdmin();
-    toast('Welcome back, Bakkr');
-  } catch (err) { msg.textContent = err.message; }
+  msg.textContent = '';
+  if (!sb) return msg.textContent = 'The database isn\'t connected yet.';
+  const email = name.toLowerCase() === C.bakkrUsername ? C.bakkrEmail : name.includes('@') ? name : '';
+  if (!email) return msg.textContent = 'Wrong username or password. Bakkr only.';
+  btn.disabled = true; btn.textContent = 'Checking…';
+  const {data, error} = await sb.auth.signInWithPassword({email, password: pass});
   btn.disabled = false; btn.textContent = 'Log in';
+  if (error) return msg.textContent = /invalid/i.test(error.message) ? 'Wrong username or password. Bakkr only.' : error.message;
+  session = data.session;
+  $('login').hidden = true; $('pass').value = '';
+  await enterAdmin();
+  toast('Welcome back, Bakkr');
 });
 $('logout').addEventListener('click', async () => {
   clearTimeout(syncTimer); await sync();
   if (Object.keys(pending).length) return toast('Some changes aren\'t saved yet. Try "Save now" first.');
-  session = null; store(SESSION, null); hist = []; queue = [];
+  await sb.auth.signOut();
+  session = null; hist = []; queue = [];
   setMode(); show('approved'); toast('Logged out');
 });
 
@@ -492,18 +471,30 @@ function setMode() {
 }
 async function enterAdmin() {
   setMode();
-  try { const {data} = await loadRemote(); D = applyPending(data); }
-  catch (e) { if (e.auth) toast('GitHub key no longer works. Re-run setup.'); }
+  try { D = applyPending(await loadRatings()); } catch (e) { toast('Could not load ratings'); }
   counts(); renderSources(); queue = []; starved = false; loadErr = '';
   show('swipe'); renderDeck();
-  if (Object.keys(pending).length) scheduleSync(1000); else setSync('saved');
+  if (Object.keys(pending).length) scheduleSync(300); else setSync('saved');
 }
 
 async function boot() {
   setMode(); show('approved');
-  try { D = applyPending(await loadPublic()); } catch (e) { $('listOk').innerHTML = '<p class="empty">Couldn\'t load the ratings. Try again in a moment.</p>'; }
+  try {
+    C = await (await fetch('/api/config', {cache: 'no-store'})).json();
+    if (!C.supabaseUrl || !C.supabaseAnonKey) throw new Error('missing');
+    sb = window.supabase.createClient(C.supabaseUrl, C.supabaseAnonKey);
+  } catch (e) {
+    $('listOk').innerHTML = '<p class="empty">The database isn\'t connected yet. Set SUPABASE_URL and SUPABASE_ANON_KEY in Vercel.</p>';
+    return;
+  }
+  session = (await sb.auth.getSession()).data.session;
+  sb.auth.onAuthStateChange((_, s) => {
+    const was = admin(); session = s;
+    if (was && !s) { setMode(); show('approved'); }
+  });
+  if (admin()) return enterAdmin();
+  try { D = await loadRatings(); } catch (e) { $('listOk').innerHTML = '<p class="empty">Couldn\'t load the ratings. Try again in a moment.</p>'; }
   counts(); renderLists();
-  if (admin()) await enterAdmin();
 }
 boot();
 })();
