@@ -1,13 +1,14 @@
-/* BakkrTomatoes — swipe to judge movies.
-   Data: TMDB (with a key) or Apple's free iTunes movie catalogue (no key).
-   Scores are kept in this browser's localStorage. */
+/* BakkrTomatoes
+   Public: everyone sees Bakkr's verdicts, read from ratings.json in the repo.
+   Admin: Bakkr logs in; his password decrypts secret.json (a GitHub key + TMDB key),
+   which lets him swipe and save verdicts back to ratings.json. */
 (() => {
 'use strict';
 
 const $ = id => document.getElementById(id);
-const CONFIG = window.BAKKR_CONFIG || {};
-const STORE = 'bakkr.v1';
+const C = window.BAKKR_CONFIG || {};
 const IMG = 'https://image.tmdb.org/t/p/';
+const SESSION = 'bakkr.session', PENDING = 'bakkr.pending', PREFS = 'bakkr.prefs';
 const GENRES = {28:'Action',12:'Adventure',16:'Animation',35:'Comedy',80:'Crime',99:'Documentary',18:'Drama',10751:'Family',14:'Fantasy',36:'History',27:'Horror',10402:'Music',9648:'Mystery',10749:'Romance',878:'Sci-Fi',10770:'TV Movie',53:'Thriller',10752:'War',37:'Western'};
 const TMDB_SOURCES = [
   ['popular','Popular right now','/movie/popular'],
@@ -27,15 +28,19 @@ const TMDB_SOURCES = [
 const APPLE_SOURCES = [['mix','Random mix'],['action','Action'],['comedy','Comedy'],['horror','Horror'],['sci-fi','Sci-Fi'],['romance','Romance'],['christmas','Christmas'],['animated','Animated']];
 const APPLE_TERMS = ['love','night','dead','war','star','king','dark','last','home','life','city','fire','blood','dream','space','time','world','house','secret','lost','wild','ghost','summer','heist','robot','shark','zombie','revenge','island','hero','monster','road','queen','mission','killer','storm','escape','family','school','detective'];
 
-/* ---------- state ---------- */
-const blank = () => ({pinHash:null, loggedIn:false, key:'', votes:{}, skipped:{}, hist:[], source:'', pages:{}});
-let S = blank();
-try { S = Object.assign(blank(), JSON.parse(localStorage.getItem(STORE) || '{}')); } catch (e) {}
-const save = () => { try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) {} };
+/* ---------- storage ---------- */
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
+const store = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
 
-const key = () => (S.key || CONFIG.tmdbKey || '').trim();
-const mode = () => key() ? 'tmdb' : 'apple';
-let queue = [], busy = false, loading = false, loadErr = '', starved = false;
+let D = {votes: {}, skipped: {}};          // what the world sees
+let session = load(SESSION, null);         // {gh, tmdb} on Bakkr's device only
+let pending = load(PENDING, {});           // unsaved changes: id -> {v, t, m}
+let prefs = load(PREFS, {source: '', pages: {}});
+const admin = () => !!session?.gh;
+const tmdbKey = () => (session?.tmdb || '').trim();
+const mode = () => tmdbKey() ? 'tmdb' : 'apple';
+
+let queue = [], busy = false, loading = false, loadErr = '', starved = false, hist = [];
 
 /* ---------- helpers ---------- */
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -44,14 +49,6 @@ let toastT;
 function toast(msg) {
   const t = $('toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 1800);
-}
-async function hash(s) {
-  s = 'bakkr-tomatoes:' + s;
-  if (window.crypto?.subtle) {
-    const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-    return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
-  }
-  let h = 5381; for (const c of s) h = (h * 33 ^ c.charCodeAt(0)) >>> 0; return 'd' + h;
 }
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); return true; }
@@ -72,16 +69,103 @@ function jsonp(url) {
     document.head.appendChild(s);
   });
 }
+const slim = m => ({id: m.id, title: m.title, year: m.year, poster: m.poster, thumb: m.thumb,
+  overview: (m.overview || '').slice(0, 400), rating: m.rating, genres: m.genres});
 
-/* ---------- data sources ---------- */
-async function tmdb(path, params = {}, k = key()) {
-  const u = new URL('https://api.themoviedb.org/3' + path);
-  const h = {accept: 'application/json'};
+/* ---------- ratings data (public read, admin write) ---------- */
+const clean = d => ({votes: (d && typeof d.votes === 'object' && d.votes) || {}, skipped: (d && typeof d.skipped === 'object' && d.skipped) || {}});
+function applyPending(d) {
+  for (const [id, p] of Object.entries(pending)) {
+    delete d.votes[id]; delete d.skipped[id];
+    if (p.v === 'skip') d.skipped[id] = 1;
+    else if (p.v) d.votes[id] = {v: p.v, t: p.t, m: p.m};
+  }
+  return d;
+}
+async function loadPublic() {
+  const urls = [`https://raw.githubusercontent.com/${C.owner}/${C.repo}/${C.branch}/ratings.json?t=${Date.now()}`, `ratings.json?t=${Date.now()}`];
+  for (const u of urls) {
+    try { const r = await fetch(u, {cache: 'no-store'}); if (r.ok) return clean(await r.json()); } catch (e) {}
+  }
+  throw new Error('Could not load ratings');
+}
+const gh = (path, opt = {}) => fetch(`https://api.github.com/repos/${C.owner}/${C.repo}${path}`, {
+  ...opt, cache: 'no-store', headers: {Authorization: 'Bearer ' + session.gh, Accept: 'application/vnd.github+json', ...(opt.headers || {})}});
+async function loadRemote() { // authoritative copy + sha, for Bakkr
+  const path = '/contents/ratings.json?ref=' + encodeURIComponent(C.branch);
+  const r = await gh(path);
+  if (r.status === 404) return {data: clean(), sha: undefined};
+  if (r.status === 401) throw Object.assign(new Error('GitHub key expired or revoked'), {auth: true});
+  if (!r.ok) throw new Error('GitHub error ' + r.status);
+  const j = await r.json();
+  let text = j.content ? BakkrCrypto.dec.decode(BakkrCrypto.unb64(j.content)) : '';
+  if (!text) text = await (await gh(path, {headers: {Accept: 'application/vnd.github.raw+json'}})).text();
+  return {data: clean(JSON.parse(text || '{}')), sha: j.sha};
+}
+
+let syncing = false, syncTimer, syncState = 'saved', lastErr = '';
+function setSync(s, err = '') {
+  syncState = s; lastErr = err;
+  const el = $('syncState');
+  el.hidden = !admin();
+  el.textContent = s === 'saving' ? 'Saving…' : s === 'waiting' ? 'Unsaved' : s === 'error' ? 'Not saved' : 'Saved';
+  if ($('syncInfo')) $('syncInfo').textContent = s === 'error' ? 'Last save failed: ' + err + '. It will retry.'
+    : Object.keys(pending).length ? Object.keys(pending).length + ' change(s) waiting to save.' : 'Everything is saved. The public page shows changes within a few minutes.';
+}
+function scheduleSync(ms = 6000) {
+  setSync('waiting');
+  clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms);
+}
+async function sync() {
+  if (!admin() || syncing) return;
+  if (!Object.keys(pending).length) return setSync('saved');
+  syncing = true; setSync('saving');
+  const sent = {...pending};
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const {data, sha} = await loadRemote();
+      applyPending(data);
+      const n = Object.keys(sent).length;
+      const body = JSON.stringify({updated: new Date().toISOString(), votes: data.votes, skipped: data.skipped}, null, 1) + '\n';
+      const r = await gh('/contents/ratings.json', {method: 'PUT', body: JSON.stringify({
+        message: `Bakkr judged ${n} movie${n === 1 ? '' : 's'}`, branch: C.branch, sha,
+        content: BakkrCrypto.b64(BakkrCrypto.enc.encode(body))})});
+      if (r.status === 409 || r.status === 422) continue; // someone else wrote; refetch and retry
+      if (r.status === 401 || r.status === 403) throw Object.assign(new Error('GitHub refused the save (key expired or lacks write access)'), {auth: true});
+      if (!r.ok) throw new Error('GitHub error ' + r.status);
+      for (const [id, p] of Object.entries(sent)) if (pending[id] === p || (pending[id] && pending[id].t === p.t)) delete pending[id];
+      store(PENDING, pending);
+      D = applyPending(data);
+      syncing = false;
+      if (Object.keys(pending).length) return scheduleSync(2000);
+      return setSync('saved');
+    }
+    throw new Error('the file kept changing');
+  } catch (e) {
+    syncing = false;
+    setSync('error', e.message || 'network error');
+    clearTimeout(syncTimer); syncTimer = setTimeout(sync, 30000);
+  }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { clearTimeout(syncTimer); sync(); } });
+
+function change(m, v) {
+  const sm = slim(m);
+  pending[m.id] = {v, t: Date.now(), m: sm};
+  store(PENDING, pending);
+  delete D.votes[m.id]; delete D.skipped[m.id];
+  if (v === 'skip') D.skipped[m.id] = 1; else if (v) D.votes[m.id] = {v, t: Date.now(), m: sm};
+  counts(); scheduleSync();
+}
+
+/* ---------- movie sources ---------- */
+async function tmdb(path, params = {}) {
+  const k = tmdbKey(), u = new URL('https://api.themoviedb.org/3' + path), h = {accept: 'application/json'};
   if (k.startsWith('eyJ')) h.Authorization = 'Bearer ' + k; else u.searchParams.set('api_key', k);
   u.searchParams.set('language', 'en-US');
   for (const [a, b] of Object.entries(params)) u.searchParams.set(a, b);
   const r = await fetch(u, {headers: h});
-  if (r.status === 401) throw new Error('TMDB rejected the key. Check it in the More tab.');
+  if (r.status === 401) throw new Error('TMDB rejected the key.');
   if (!r.ok) throw new Error('TMDB error ' + r.status);
   return r.json();
 }
@@ -100,24 +184,27 @@ async function apple(term, limit = 50) {
   const d = await jsonp('https://itunes.apple.com/search?media=movie&entity=movie&country=US&limit=' + limit + '&term=' + encodeURIComponent(term));
   return (d.results || []).filter(r => r.trackId && r.kind === 'feature-movie').map(fromApple);
 }
-
+function currentSource() {
+  const list = mode() === 'tmdb' ? TMDB_SOURCES : APPLE_SOURCES;
+  if (!list.some(x => x[0] === prefs.source)) prefs.source = list[0][0];
+  return prefs.source;
+}
 async function fetchBatch() {
-  const src = currentSource();
-  const pg = (S.pages[mode() + ':' + src] || 0) + 1;
-  S.pages[mode() + ':' + src] = pg;
+  const src = currentSource(), pk = mode() + ':' + src;
+  const pg = (prefs.pages[pk] || 0) + 1;
+  prefs.pages[pk] = pg; store(PREFS, prefs);
   if (mode() === 'tmdb') {
     const s = TMDB_SOURCES.find(x => x[0] === src) || TMDB_SOURCES[0];
     const params = {page: pg};
     if (s[3]) Object.assign(params, {with_genres: s[3], sort_by: 'popularity.desc', 'vote_count.gte': 150});
     const d = await tmdb(s[2], params);
-    if (pg >= Math.min(d.total_pages || 1, 500)) S.pages[mode() + ':' + src] = 0; // wrap around
+    if (pg >= Math.min(d.total_pages || 1, 500)) prefs.pages[pk] = 0;
     return (d.results || []).map(fromTmdb);
   }
   const term = src === 'mix' ? APPLE_TERMS[(Math.random() * APPLE_TERMS.length) | 0]
     : src + ' ' + ['', 'movie', 'night', 'love', 'dead', 'man'][pg % 6];
   return shuffle(await apple(term.trim()));
 }
-
 async function fill() {
   if (loading || queue.length >= 6) return;
   loading = true; loadErr = '';
@@ -126,40 +213,35 @@ async function fill() {
   try {
     for (let tries = 0; tries < 6 && queue.length < 6; tries++) {
       const have = new Set(queue.map(m => m.id));
-      const fresh = (await fetchBatch()).filter(m => !S.votes[m.id] && !S.skipped[m.id] && !have.has(m.id));
+      const fresh = (await fetchBatch()).filter(m => !D.votes[m.id] && !D.skipped[m.id] && !have.has(m.id));
       const wasEmpty = !queue.length;
       queue.push(...fresh); added += fresh.length;
       if (wasEmpty && queue.length) renderDeck();
     }
-    save();
   } catch (e) { loadErr = e.message || 'Could not reach the movie database.'; }
   if (!added) starved = true;
   if (!queue.length && !loadErr) loadErr = 'No new movies in this list right now. Try another list.';
   loading = false;
   renderDeck();
 }
-function currentSource() {
-  const list = mode() === 'tmdb' ? TMDB_SOURCES : APPLE_SOURCES;
-  if (!list.some(x => x[0] === S.source)) S.source = list[0][0];
-  return S.source;
-}
 
 /* ---------- deck ---------- */
+const metaHTML = m => `${m.year ? `<span>${esc(m.year)}</span>` : ''}${m.rating ? `<span class="star">★ ${esc(m.rating)}</span>` : ''}${m.genres ? `<span>${esc(m.genres)}</span>` : ''}`;
 function cardHTML(m, i) {
-  const cls = i === 0 ? '' : ' back' + i;
-  return `<article class="card${cls}" data-id="${esc(m.id)}">
+  return `<article class="card${i ? ' back' + i : ''}" data-id="${esc(m.id)}">
     ${m.poster ? `<img class="poster" src="${esc(m.poster)}" alt="" draggable="false">` : `<div class="noposter">${esc(m.title)}</div>`}
     <div class="stamp ok">Certified<small>Bakkr approved</small></div>
     <div class="stamp bad">Certified<small>Trash</small></div>
     <div class="stamp skip">Not seen</div>
     <div class="info">
       <h2>${esc(m.title)}</h2>
-      <div class="meta">${m.year ? `<span>${esc(m.year)}</span>` : ''}${m.rating ? `<span class="star">★ ${esc(m.rating)}</span>` : ''}${m.genres ? `<span>${esc(m.genres)}</span>` : ''}</div>
+      <div class="meta">${metaHTML(m)}</div>
       ${m.overview ? `<p class="ov">${esc(m.overview)}</p><button class="more" type="button">More info</button>` : ''}
     </div>
   </article>`;
 }
 function renderDeck() {
+  if (!admin()) return;
   const deck = $('deck');
   deck.innerHTML = queue.slice(0, 3).map(cardHTML).reverse().join('');
   const top = deck.lastElementChild;
@@ -168,12 +250,11 @@ function renderDeck() {
   if (queue.length < 4 && !starved && !loadErr) fill();
 }
 function renderEmpty() {
-  const none = !queue.length;
-  $('deckEmpty').hidden = !none;
+  $('deckEmpty').hidden = !!queue.length;
   $('retryBtn').hidden = !loadErr;
   $('deckEmptyMsg').textContent = loadErr || (loading ? 'Loading movies…' : 'No more movies here. Pick another list.');
 }
-function topCard() { return $('deck').lastElementChild; }
+const topCard = () => $('deck').lastElementChild;
 
 function bindDrag(el, m) {
   let sx = 0, sy = 0, dx = 0, dy = 0, t0 = 0, down = false;
@@ -206,12 +287,10 @@ function bindDrag(el, m) {
   el.addEventListener('pointerup', up);
   el.addEventListener('pointercancel', up);
 }
-
 function decide(v) {
   const el = topCard(), m = queue[0];
   if (busy || !el || !m) return;
-  busy = true;
-  closeSheet();
+  busy = true; closeSheet();
   const w = window.innerWidth;
   el.classList.add('anim');
   const s = el.querySelector(v === 'approved' ? '.stamp.ok' : v === 'trash' ? '.stamp.bad' : '.stamp.skip');
@@ -221,62 +300,59 @@ function decide(v) {
   const next = el.previousElementSibling;
   if (next) { next.classList.add('anim'); next.classList.remove('back1'); }
   setTimeout(() => {
-    record(m, v);
-    queue.shift();
-    busy = false;
-    renderDeck();
+    const prev = D.votes[m.id]?.v || (D.skipped[m.id] ? 'skip' : null);
+    hist.push({m, prev}); if (hist.length > 40) hist.shift();
+    change(m, v);
+    toast(v === 'approved' ? 'Certified Bakkr Approved' : v === 'trash' ? 'Certified Trash' : 'Skipped');
+    queue.shift(); busy = false; renderDeck();
   }, 300);
-}
-
-function record(m, v) {
-  const prev = S.votes[m.id]?.v || (S.skipped[m.id] ? 'skip' : null);
-  if (v === 'skip') { S.skipped[m.id] = 1; delete S.votes[m.id]; }
-  else { S.votes[m.id] = {v, t: Date.now(), m}; delete S.skipped[m.id]; }
-  S.hist.push({m, prev}); if (S.hist.length > 40) S.hist.shift();
-  save(); counts();
-  toast(v === 'approved' ? 'Certified Bakkr Approved' : v === 'trash' ? 'Certified Trash' : 'Skipped');
-}
-function setVerdict(m, v) { // from search / lists, no undo history
-  if (!v) delete S.votes[m.id]; else { S.votes[m.id] = {v, t: Date.now(), m}; delete S.skipped[m.id]; }
-  save(); counts(); renderLists();
-  toast(!v ? 'Verdict removed' : v === 'approved' ? 'Certified Bakkr Approved' : 'Certified Trash');
 }
 function undo() {
   if (busy) return;
-  const h = S.hist.pop();
+  const h = hist.pop();
   if (!h) return toast('Nothing to undo');
-  delete S.votes[h.m.id]; delete S.skipped[h.m.id];
-  if (h.prev === 'skip') S.skipped[h.m.id] = 1;
-  else if (h.prev) S.votes[h.m.id] = {v: h.prev, t: Date.now(), m: h.m};
+  change(h.m, h.prev);
   queue = queue.filter(x => x.id !== h.m.id); queue.unshift(h.m);
-  save(); counts(); renderDeck(); show('swipe');
+  renderDeck(); show('swipe');
   toast('Undone: ' + h.m.title);
 }
+function setVerdict(m, v) {
+  change(m, v); renderLists();
+  queue = queue.filter(x => x.id !== m.id);
+  toast(!v ? 'Verdict removed' : v === 'approved' ? 'Certified Bakkr Approved' : 'Certified Trash');
+}
 
-/* ---------- lists, search, sheet ---------- */
+/* ---------- lists ---------- */
 function counts() {
-  const all = Object.values(S.votes);
-  $('cOk').textContent = all.filter(x => x.v === 'approved').length;
-  $('cBad').textContent = all.filter(x => x.v === 'trash').length;
+  const all = Object.values(D.votes);
+  const ok = all.filter(x => x.v === 'approved').length, bad = all.filter(x => x.v === 'trash').length;
+  $('cOk').textContent = ok; $('cBad').textContent = bad;
+  $('cPct').textContent = ok + bad ? Math.round(100 * ok / (ok + bad)) + '%' : '–';
+  $('barOk').style.width = ok + bad ? (100 * ok / (ok + bad)) + '%' : '50%';
+  $('heroTitle').textContent = ok + bad ? 'Bakkr has spoken.' : 'Bakkr is warming up.';
 }
-function tile(x) {
-  const m = x.m;
+const tile = x => {
+  const m = x.m || {};
   return `<button class="tile" data-id="${esc(m.id)}">${m.thumb ? `<img src="${esc(m.thumb)}" alt="" loading="lazy">` : `<div class="ph">${esc(m.title)}</div>`}<span>${esc(m.title)}${m.year ? ' (' + esc(m.year) + ')' : ''}</span></button>`;
-}
+};
 function renderLists() {
-  const all = Object.values(S.votes).sort((a, b) => b.t - a.t);
-  const ok = all.filter(x => x.v === 'approved'), bad = all.filter(x => x.v === 'trash');
-  $('listOk').innerHTML = ok.map(tile).join('') || '<p class="empty">Nothing approved yet. Swipe right on a movie Bakkr loves.</p>';
-  $('listBad').innerHTML = bad.map(tile).join('') || '<p class="empty">No trash yet. Swipe left on the stinkers.</p>';
+  const f = id => (document.querySelector(`.filter[data-for=${id}]`)?.value || '').trim().toLowerCase();
+  const all = Object.values(D.votes).filter(x => x && x.m).sort((a, b) => b.t - a.t);
+  const pick = (v, id) => all.filter(x => x.v === v && (!f(id) || (x.m.title || '').toLowerCase().includes(f(id))));
+  const ok = pick('approved', 'listOk'), bad = pick('trash', 'listBad');
+  $('listOk').innerHTML = ok.map(tile).join('') || `<p class="empty">${f('listOk') ? 'No match.' : 'Nothing approved yet.'}</p>`;
+  $('listBad').innerHTML = bad.map(tile).join('') || `<p class="empty">${f('listBad') ? 'No match.' : 'No trash yet.'}</p>`;
 }
+for (const i of document.querySelectorAll('.filter')) i.addEventListener('input', renderLists);
 for (const id of ['listOk', 'listBad']) $(id).addEventListener('click', e => {
   const b = e.target.closest('.tile'); if (!b) return;
-  const x = S.votes[b.dataset.id]; if (x) openSheet(x.m, 'list');
+  const x = D.votes[b.dataset.id]; if (x) openSheet(x.m, 'list');
 });
 
+/* ---------- search ---------- */
 let results = [];
 function itemHTML(m) {
-  const v = S.votes[m.id]?.v;
+  const v = D.votes[m.id]?.v;
   return `<div class="item" data-id="${esc(m.id)}">
     ${m.thumb ? `<img src="${esc(m.thumb)}" alt="" loading="lazy">` : '<div class="ph"></div>'}
     <div><h3>${esc(m.title)}</h3>
@@ -298,22 +374,23 @@ $('results').addEventListener('click', e => {
   const b = e.target.closest('button[data-a]'); if (!b) return;
   const m = results.find(x => x.id === b.closest('.item').dataset.id); if (!m) return;
   if (b.dataset.a === 'info') return openSheet(m, 'list');
-  setVerdict(m, b.dataset.a); queue = queue.filter(x => x.id !== m.id); renderResults();
+  setVerdict(m, b.dataset.a); renderResults();
 });
 
+/* ---------- detail sheet ---------- */
 let sheetM = null, sheetCtx = '';
 function openSheet(m, ctx) {
   sheetM = m; sheetCtx = ctx;
-  const v = S.votes[m.id]?.v;
+  const v = D.votes[m.id]?.v;
   $('sheetBody').innerHTML = `<div class="sheet-top">
       ${m.thumb ? `<img src="${esc(m.thumb)}" alt="">` : '<div class="ph"></div>'}
       <div><h2 id="sheetTitle">${esc(m.title)}</h2>
-      <div class="meta">${m.year ? `<span>${esc(m.year)}</span>` : ''}${m.rating ? `<span class="star">★ ${esc(m.rating)}</span>` : ''}${m.genres ? `<span>${esc(m.genres)}</span>` : ''}</div>
+      <div class="meta">${metaHTML(m)}</div>
       ${v ? `<p><span class="badge ${v === 'approved' ? 'ok' : 'bad'}">${v === 'approved' ? 'Certified Bakkr approved' : 'Certified trash'}</span></p>` : ''}</div>
     </div>
     ${m.overview ? `<p>${esc(m.overview)}</p>` : ''}
-    <div class="row"><button class="btn badb" data-a="trash">Certified trash</button><button class="btn okb" data-a="approved">Bakkr approved</button>
-    ${ctx === 'list' && v ? '<button class="btn" data-a="remove">Remove verdict</button>' : ''}</div>`;
+    ${admin() ? `<div class="row"><button class="btn badb" data-a="trash">Certified trash</button><button class="btn okb" data-a="approved">Bakkr approved</button>
+    ${ctx === 'list' && v ? '<button class="btn" data-a="remove">Remove verdict</button>' : ''}</div>` : ''}`;
   $('sheet').hidden = false;
   $('sheetClose').focus();
 }
@@ -321,16 +398,18 @@ function closeSheet() { $('sheet').hidden = true; sheetM = null; }
 $('sheetClose').addEventListener('click', closeSheet);
 $('sheet').addEventListener('click', e => { if (e.target === $('sheet')) closeSheet(); });
 $('sheetBody').addEventListener('click', e => {
-  const b = e.target.closest('button[data-a]'); if (!b || !sheetM) return;
-  const a = b.dataset.a, m = sheetM;
+  const b = e.target.closest('button[data-a]'); if (!b || !sheetM || !admin()) return;
+  const a = b.dataset.a;
   if (sheetCtx === 'deck') return decide(a);
-  setVerdict(m, a === 'remove' ? null : a);
+  setVerdict(sheetM, a === 'remove' ? null : a);
   if (results.length) renderResults();
   closeSheet();
 });
 
 /* ---------- navigation ---------- */
 function show(v) {
+  if (!admin() && !['approved', 'trash'].includes(v)) v = 'approved';
+  document.body.dataset.view = v;
   for (const s of document.querySelectorAll('.view')) s.hidden = s.id !== 'v-' + v;
   for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('on', b.dataset.v === v);
   if (v === 'approved' || v === 'trash') renderLists();
@@ -338,95 +417,93 @@ function show(v) {
   window.scrollTo(0, 0);
 }
 document.querySelector('.tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(b.dataset.v); });
-
 $('btnOk').addEventListener('click', () => decide('approved'));
 $('btnTrash').addEventListener('click', () => decide('trash'));
 $('btnSkip').addEventListener('click', () => decide('skip'));
 $('btnUndo').addEventListener('click', undo);
 $('retryBtn').addEventListener('click', () => { loadErr = ''; starved = false; fill(); });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') return closeSheet();
-  if ($('app').hidden || $('v-swipe').hidden || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
+  if (e.key === 'Escape') { closeSheet(); $('login').hidden = true; return; }
+  if (!admin() || $('v-swipe').hidden || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
   if (e.key === 'ArrowRight') decide('approved');
   else if (e.key === 'ArrowLeft') decide('trash');
   else if (e.key === 'ArrowUp') { e.preventDefault(); decide('skip'); }
   else if ((e.ctrlKey || e.metaKey) && e.key === 'z') undo();
 });
-
 function renderSources() {
-  const list = mode() === 'tmdb' ? TMDB_SOURCES : APPLE_SOURCES;
-  const cur = currentSource();
+  const list = mode() === 'tmdb' ? TMDB_SOURCES : APPLE_SOURCES, cur = currentSource();
   $('source').innerHTML = list.map(s => `<option value="${s[0]}"${s[0] === cur ? ' selected' : ''}>${esc(s[1])}</option>`).join('');
 }
-$('source').addEventListener('change', e => { S.source = e.target.value; save(); queue = []; starved = false; loadErr = ''; renderDeck(); });
+$('source').addEventListener('change', e => { prefs.source = e.target.value; store(PREFS, prefs); queue = []; starved = false; loadErr = ''; renderDeck(); });
 
-/* ---------- settings ---------- */
 function renderSettings() {
-  $('srcStatus').textContent = mode() === 'tmdb'
-    ? (S.key ? 'Using TMDB with the key saved on this device.' : 'Using TMDB with the site\'s built-in key.')
-    : 'No TMDB key yet: using Apple\'s free movie catalogue.';
-  $('tmdbKey').value = '';
+  $('srcStatus').textContent = mode() === 'tmdb' ? 'Connected to TMDB.' : 'No TMDB key in the login, so movies come from Apple\'s free catalogue. Re-run setup.html with a TMDB key to switch.';
+  setSync(syncState, lastErr);
 }
-function resetDeck() { queue = []; starved = false; loadErr = ''; S.pages = {}; save(); renderSources(); renderDeck(); }
-$('saveKey').addEventListener('click', async () => {
-  const k = $('tmdbKey').value.trim(); if (!k) return toast('Paste a key first');
-  try { await tmdb('/movie/popular', {page: 1}, k); }
-  catch (e) { return toast(e.message.includes('rejected') ? 'TMDB rejected that key' : 'Could not reach TMDB'); }
-  S.key = k; resetDeck(); renderSettings(); toast('TMDB connected');
-});
-$('clearKey').addEventListener('click', () => { S.key = ''; resetDeck(); renderSettings(); toast('Key removed'); });
-$('copyList').addEventListener('click', async () => {
-  const all = Object.values(S.votes).sort((a, b) => b.t - a.t);
+$('syncNow').addEventListener('click', () => { clearTimeout(syncTimer); sync(); });
+for (const b of document.querySelectorAll('.copyList')) b.addEventListener('click', async () => {
+  const all = Object.values(D.votes).filter(x => x.m).sort((a, b) => b.t - a.t);
   const line = x => '• ' + x.m.title + (x.m.year ? ` (${x.m.year})` : '');
   const ok = all.filter(x => x.v === 'approved'), bad = all.filter(x => x.v === 'trash');
-  const text = `BakkrTomatoes verdicts\n\nCERTIFIED BAKKR APPROVED (${ok.length})\n${ok.map(line).join('\n') || '—'}\n\nCERTIFIED TRASH (${bad.length})\n${bad.map(line).join('\n') || '—'}\n`;
+  const text = `BakkrTomatoes verdicts\n\nCERTIFIED BAKKR APPROVED (${ok.length})\n${ok.map(line).join('\n') || '—'}\n\nCERTIFIED TRASH (${bad.length})\n${bad.map(line).join('\n') || '—'}\n\n${location.href.split('#')[0]}`;
   toast(await copy(text) ? 'Verdict list copied' : 'Copy failed');
 });
-$('copyBackup').addEventListener('click', async () => {
-  toast(await copy(JSON.stringify({bakkr: 1, votes: S.votes, skipped: S.skipped})) ? 'Backup copied' : 'Copy failed');
-});
-$('showRestore').addEventListener('click', () => { $('restoreBox').hidden = !$('restoreBox').hidden; });
-$('doRestore').addEventListener('click', () => {
-  try {
-    const d = JSON.parse($('restoreText').value);
-    if (!d || typeof d.votes !== 'object') throw 0;
-    Object.assign(S.votes, d.votes); Object.assign(S.skipped, d.skipped || {});
-    save(); counts(); $('restoreText').value = ''; $('restoreBox').hidden = true;
-    queue = queue.filter(m => !S.votes[m.id]); renderDeck();
-    toast('Backup restored');
-  } catch (e) { toast('That backup could not be read'); }
-});
-$('logout').addEventListener('click', () => { S.loggedIn = false; save(); showLogin(); });
-$('changePin').addEventListener('click', () => { S.pinHash = null; S.loggedIn = false; save(); showLogin(); });
 
 /* ---------- login ---------- */
-function showLogin() {
-  const create = !S.pinHash;
-  $('app').hidden = true; $('login').hidden = false;
-  $('pinLabel').textContent = create ? 'Create a PIN (4–8 digits)' : 'PIN';
-  $('pin2').hidden = !create; $('pin2').required = create;
-  $('loginBtn').textContent = create ? 'Create PIN & enter' : 'Log in';
-  $('loginHint').textContent = create ? 'Only Bakkr gets to judge. Pick a PIN to lock the scorecard on this phone.' : 'Welcome back, critic.';
-  $('pin').value = $('pin2').value = ''; $('loginMsg').textContent = '';
-  setTimeout(() => $('pin').focus(), 50);
-}
+$('loginOpen').addEventListener('click', () => {
+  $('login').hidden = false; $('loginMsg').textContent = ''; $('pass').value = '';
+  setTimeout(() => $('user').focus(), 50);
+});
+$('loginClose').addEventListener('click', () => $('login').hidden = true);
+$('login').addEventListener('click', e => { if (e.target === $('login')) $('login').hidden = true; });
 $('loginForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const p = $('pin').value.trim();
-  if (!/^\d{4,8}$/.test(p)) return $('loginMsg').textContent = 'Use 4 to 8 digits.';
-  if (!S.pinHash) {
-    if (p !== $('pin2').value.trim()) return $('loginMsg').textContent = 'The PINs don\'t match.';
-    S.pinHash = await hash(p);
-  } else if (await hash(p) !== S.pinHash) {
-    $('pin').value = ''; return $('loginMsg').textContent = 'Wrong PIN. Bakkr only.';
-  }
-  S.loggedIn = true; save(); enter();
+  const user = $('user').value.trim(), pass = $('pass').value;
+  const msg = $('loginMsg'), btn = $('loginBtn');
+  msg.textContent = ''; btn.disabled = true; btn.textContent = 'Checking…';
+  try {
+    if (!window.crypto?.subtle) throw new Error('This browser can\'t log in here (needs https).');
+    const r = await fetch('secret.json?t=' + Date.now(), {cache: 'no-store'});
+    if (!r.ok) throw new Error('Login isn\'t set up yet. Run setup.html first.');
+    const box = await r.json();
+    let keys;
+    try { keys = await BakkrCrypto.open(box, user, pass); }
+    catch (_) { throw new Error('Wrong username or password. Bakkr only.'); }
+    session = {gh: keys.gh, tmdb: keys.tmdb || ''};
+    store(SESSION, session);
+    $('login').hidden = true; $('pass').value = '';
+    await enterAdmin();
+    toast('Welcome back, Bakkr');
+  } catch (err) { msg.textContent = err.message; }
+  btn.disabled = false; btn.textContent = 'Log in';
+});
+$('logout').addEventListener('click', async () => {
+  clearTimeout(syncTimer); await sync();
+  if (Object.keys(pending).length) return toast('Some changes aren\'t saved yet. Try "Save now" first.');
+  session = null; store(SESSION, null); hist = []; queue = [];
+  setMode(); show('approved'); toast('Logged out');
 });
 
-function enter() {
-  $('login').hidden = true; $('app').hidden = false;
-  counts(); renderSources(); show('swipe'); renderDeck();
+function setMode() {
+  document.body.classList.toggle('admin', admin());
+  document.body.classList.toggle('public', !admin());
+  $('loginOpen').hidden = admin();
+  $('syncState').hidden = !admin();
+}
+async function enterAdmin() {
+  setMode();
+  try { const {data} = await loadRemote(); D = applyPending(data); }
+  catch (e) { if (e.auth) toast('GitHub key no longer works. Re-run setup.'); }
+  counts(); renderSources(); queue = []; starved = false; loadErr = '';
+  show('swipe'); renderDeck();
+  if (Object.keys(pending).length) scheduleSync(1000); else setSync('saved');
 }
 
-if (S.loggedIn && S.pinHash) enter(); else showLogin();
+async function boot() {
+  setMode(); show('approved');
+  try { D = applyPending(await loadPublic()); } catch (e) { $('listOk').innerHTML = '<p class="empty">Couldn\'t load the ratings. Try again in a moment.</p>'; }
+  counts(); renderLists();
+  if (admin()) await enterAdmin();
+}
+boot();
 })();

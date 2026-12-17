@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2a0b0a">
 <title>BakkrTomatoes</title>
-<meta name="description" content="BakkrTomatoes: one man, one thumb, every movie. Swipe left for Certified Trash, right for Certified Bakkr Approved.">
+<meta name="description" content="BakkrTomatoes: one critic, every movie. See what's Certified Bakkr Approved and what's Certified Trash.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,43 +13,34 @@
 <link href="https://fonts.googleapis.com/css2?family=Bowlby+One&family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body class="public">
 
-<!-- ============ LOGIN ============ -->
-<section id="login" class="screen login" hidden>
-  <div class="login-card">
-    <svg class="logo-big" viewBox="0 0 64 64" aria-hidden="true"><use href="#tomato"/></svg>
-    <h1 class="brand">Bakkr<span>Tomatoes</span></h1>
-    <p class="tag">One critic. One thumb. Every movie.</p>
-    <form id="loginForm" autocomplete="off">
-      <label for="who">Critic</label>
-      <input id="who" value="Bakkr" readonly>
-      <label for="pin" id="pinLabel">PIN</label>
-      <input id="pin" type="password" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="8" placeholder="••••" required>
-      <input id="pin2" type="password" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="8" placeholder="Repeat PIN" hidden>
-      <p id="loginMsg" class="msg" role="alert"></p>
-      <button class="btn primary" id="loginBtn" type="submit">Log in</button>
-    </form>
-    <p class="fine" id="loginHint"></p>
-  </div>
-</section>
-
-<!-- ============ APP ============ -->
-<div id="app" class="app" hidden>
+<div id="app" class="app">
   <header class="top">
     <div class="brand-row">
       <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><use href="#tomato"/></svg>
       <span class="brand small">Bakkr<span>Tomatoes</span></span>
     </div>
-    <div class="score" aria-label="Scoreboard">
-      <span class="chip ok" title="Bakkr Approved"><b id="cOk">0</b> approved</span>
-      <span class="chip bad" title="Certified Trash"><b id="cBad">0</b> trash</span>
+    <div class="score">
+      <span id="syncState" class="chip sync admin-only" hidden></span>
+      <button class="chip linkish" id="loginOpen">Bakkr login</button>
     </div>
   </header>
 
   <main>
-    <!-- Swipe -->
-    <section id="v-swipe" class="view">
+    <!-- Public hero -->
+    <section class="hero">
+      <h1 id="heroTitle">Bakkr has spoken.</h1>
+      <div class="stats">
+        <div class="stat ok"><b id="cOk">0</b><span>Certified Bakkr Approved</span></div>
+        <div class="stat bad"><b id="cBad">0</b><span>Certified Trash</span></div>
+        <div class="stat"><b id="cPct">–</b><span>approval rate</span></div>
+      </div>
+      <div class="bar" aria-hidden="true"><i id="barOk"></i></div>
+    </section>
+
+    <!-- Swipe (admin) -->
+    <section id="v-swipe" class="view" hidden>
       <div class="toolbar">
         <label class="sr" for="source">Movie list</label>
         <select id="source"></select>
@@ -78,7 +69,7 @@
       <p class="hint">Swipe ← trash · → approved · ↑ haven't seen it</p>
     </section>
 
-    <!-- Search -->
+    <!-- Search (admin) -->
     <section id="v-search" class="view" hidden>
       <form id="searchForm" class="search">
         <label class="sr" for="q">Search movies</label>
@@ -88,66 +79,77 @@
       <div id="results" class="list"></div>
     </section>
 
-    <!-- Verdict lists -->
-    <section id="v-approved" class="view" hidden>
-      <h2 class="vh ok">Certified Bakkr Approved</h2>
+    <!-- Verdict lists (public) -->
+    <section id="v-approved" class="view">
+      <div class="list-head">
+        <h2 class="vh ok">Certified Bakkr Approved</h2>
+        <input class="filter" data-for="listOk" type="search" placeholder="Filter…" aria-label="Filter approved movies">
+      </div>
       <div id="listOk" class="grid"></div>
     </section>
     <section id="v-trash" class="view" hidden>
-      <h2 class="vh bad">Certified Trash</h2>
+      <div class="list-head">
+        <h2 class="vh bad">Certified Trash</h2>
+        <input class="filter" data-for="listBad" type="search" placeholder="Filter…" aria-label="Filter trash movies">
+      </div>
       <div id="listBad" class="grid"></div>
     </section>
 
-    <!-- Settings -->
+    <!-- Settings (admin) -->
     <section id="v-settings" class="view" hidden>
-      <h2 class="vh">Settings</h2>
+      <h2 class="vh">Bakkr's corner</h2>
+      <div class="panel">
+        <h3>Saving</h3>
+        <p id="syncInfo" class="fine"></p>
+        <div class="row"><button class="btn" id="syncNow">Save now</button></div>
+      </div>
       <div class="panel">
         <h3>Movie database</h3>
         <p id="srcStatus" class="fine"></p>
-        <label for="tmdbKey">TMDB API key or read access token</label>
-        <input id="tmdbKey" type="password" autocomplete="off" placeholder="Paste key from themoviedb.org">
-        <div class="row">
-          <button class="btn primary" id="saveKey">Save key</button>
-          <button class="btn" id="clearKey">Remove</button>
-        </div>
-        <p class="fine">Free key: sign up at themoviedb.org → Settings → API. Without a key the site uses the free Apple movie catalogue instead.</p>
       </div>
       <div class="panel">
         <h3>Share the verdicts</h3>
-        <p class="fine">Copies Bakkr's full list as text, ready to paste in a group chat.</p>
-        <button class="btn primary" id="copyList">Copy verdict list</button>
-      </div>
-      <div class="panel">
-        <h3>Backup</h3>
-        <p class="fine">Scores are saved on this device. Copy a backup to move them to another phone.</p>
-        <div class="row">
-          <button class="btn" id="copyBackup">Copy backup</button>
-          <button class="btn" id="showRestore">Restore…</button>
-        </div>
-        <div id="restoreBox" hidden>
-          <label for="restoreText">Paste backup</label>
-          <textarea id="restoreText" rows="4"></textarea>
-          <button class="btn primary" id="doRestore">Restore backup</button>
-        </div>
+        <p class="fine">Copies the full list as text, ready to paste in a group chat.</p>
+        <button class="btn primary copyList">Copy verdict list</button>
       </div>
       <div class="panel">
         <h3>Account</h3>
-        <div class="row">
-          <button class="btn" id="changePin">Change PIN</button>
-          <button class="btn" id="logout">Log out</button>
-        </div>
+        <p class="fine">Logged in as Bakkrthepro.</p>
+        <div class="row"><button class="btn" id="logout">Log out</button></div>
       </div>
-      <p class="fine credit">Movie data and posters from TMDB (themoviedb.org). This site uses the TMDB API but is not endorsed or certified by TMDB.</p>
     </section>
+
+    <div class="pub-foot">
+      <button class="btn copyList">Copy Bakkr's list</button>
+      <p class="fine credit">Movie data and posters from TMDB (themoviedb.org) and Apple. This site uses the TMDB API but is not endorsed or certified by TMDB.</p>
+    </div>
   </main>
 
   <nav class="tabs" aria-label="Sections">
-    <button data-v="swipe" class="on"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="3"/></svg>Swipe</button>
-    <button data-v="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>Search</button>
-    <button data-v="approved"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Approved</button>
+    <button data-v="swipe" class="admin-only"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="3"/></svg>Swipe</button>
+    <button data-v="search" class="admin-only"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>Search</button>
+    <button data-v="approved" class="on"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Approved</button>
     <button data-v="trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13"/></svg>Trash</button>
-    <button data-v="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>More</button>
+    <button data-v="settings" class="admin-only"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>More</button>
   </nav>
+</div>
+
+<!-- Login -->
+<div id="login" class="sheet center" hidden>
+  <div class="sheet-card login-card" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <button class="x" id="loginClose" aria-label="Close">×</button>
+    <svg class="logo-big" viewBox="0 0 64 64" aria-hidden="true"><use href="#tomato"/></svg>
+    <h2 class="brand" id="loginTitle">Critic login</h2>
+    <p class="tag">Only Bakkr gets to judge.</p>
+    <form id="loginForm">
+      <label for="user">Username</label>
+      <input id="user" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="pass">Password</label>
+      <input id="pass" type="password" autocomplete="current-password" required>
+      <p id="loginMsg" class="msg" role="alert"></p>
+      <button class="btn primary" id="loginBtn" type="submit">Log in</button>
+    </form>
+  </div>
 </div>
 
 <div id="toast" class="toast" role="status" hidden></div>
@@ -160,7 +162,6 @@
   </div>
 </div>
 
-<!-- Shared SVG: original tomato mark -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="tomato" viewBox="0 0 64 64">
     <circle cx="32" cy="36" r="24" fill="#ff4a3a"/>
@@ -171,6 +172,7 @@
 </svg>
 
 <script src="config.js"></script>
+<script src="crypto.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

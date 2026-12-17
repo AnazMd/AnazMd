@@ -1,7 +1,8 @@
-// BakkrTomatoes configuration.
-// Optional: put a TMDB key here so it works on every device without typing it in.
-// Leave empty to enter the key in the site's "More" tab instead (kept on that device only).
-// Note: anything in this file is public on GitHub.
+// BakkrTomatoes configuration (public — no secrets here).
+// Ratings live in ratings.json in this repo/branch; Bakkr's login unlocks an
+// encrypted GitHub key (secret.json, made by setup.html) that lets him save them.
 window.BAKKR_CONFIG = {
-  tmdbKey: ""
+  owner: "AnazMd",
+  repo: "AnazMd",
+  branch: "claude/youthful-archimedes-g5lwa2"
 };
